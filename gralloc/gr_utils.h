@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2016,2018-2021, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2011-2016,2018-2020, The Linux Foundation. All rights reserved.
 
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -27,51 +27,13 @@
  * IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-/*
-* Changes from Qualcomm Innovation Center are provided under the following license:
-*
-* Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
-*
-* Redistribution and use in source and binary forms, with or without
-* modification, are permitted (subject to the limitations in the
-* disclaimer below) provided that the following conditions are met:
-*
-*    * Redistributions of source code must retain the above copyright
-*      notice, this list of conditions and the following disclaimer.
-*
-*    * Redistributions in binary form must reproduce the above
-*      copyright notice, this list of conditions and the following
-*      disclaimer in the documentation and/or other materials provided
-*      with the distribution.
-*
-*    * Neither the name of Qualcomm Innovation Center, Inc. nor the names of its
-*      contributors may be used to endorse or promote products derived
-*      from this software without specific prior written permission.
-*
-* NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
-* GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
-* HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
-* WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
-* MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
-* IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
-* ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-* DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
-* GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-* INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
-* IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
-* OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN
-* IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-*/
-
 #ifndef __GR_UTILS_H__
 #define __GR_UTILS_H__
 
 #include <android/hardware/graphics/common/1.2/types.h>
-#include <gralloctypes/Gralloc4.h>
-#include <limits>
-#include <vector>
 
-#include "QtiGrallocPriv.h"
+#include <limits>
+
 #include "gralloc_priv.h"
 #include "qdMetaData.h"
 
@@ -90,8 +52,6 @@
 
 #define INT(exp) static_cast<int>(exp)
 #define UINT(exp) static_cast<unsigned int>(exp)
-
-#define OVERFLOW(x, y) (((y) != 0) && ((x) > (UINT_MAX / (y))))
 
 using android::hardware::graphics::common::V1_1::BufferUsage;
 
@@ -209,7 +169,6 @@ struct PlaneLayoutInfo {
 bool IsYuvFormat(int format);
 bool IsCompressedRGBFormat(int format);
 bool IsUncompressedRGBFormat(int format);
-bool IsGpuDepthStencilFormat(int format);
 uint32_t GetBppForUncompressedRGB(int format);
 bool CpuCanAccess(uint64_t usage);
 bool CpuCanRead(uint64_t usage);
@@ -237,7 +196,6 @@ int GetRgbDataAddress(private_handle_t *hnd, void **rgb_data);
 bool IsUBwcFormat(int format);
 bool IsUBwcSupported(int format);
 bool IsTileRendered(int format);
-bool IsOnlyGpuCpuUsage(uint64_t usage);
 bool IsUBwcPISupported(int format, uint64_t usage);
 bool IsUBwcEnabled(int format, uint64_t usage);
 bool IsCameraCustomFormat(int format, uint64_t usage);
@@ -272,18 +230,6 @@ bool HasAlphaComponent(int32_t format);
 void GetDRMFormat(uint32_t format, uint32_t flags, uint32_t *drm_format,
                   uint64_t *drm_format_modifier);
 bool CanAllocateZSLForSecureCamera();
-
-uint64_t GetMetaDataSize(uint64_t reserved_region_size);
-void UnmapAndReset(private_handle_t *handle, uint64_t reserved_region_size = 0);
-int ValidateAndMap(private_handle_t *handle, uint64_t reserved_region_size = 0);
-Error GetColorSpaceFromColorMetaData(ColorMetaData color_metadata, uint32_t *color_space);
-Error GetMetaDataByReference(void *buffer, int64_t type, void **out);
-Error GetMetaDataValue(void *buffer, int64_t type, void *in);
-Error GetMetaDataInternal(void *buffer, int64_t type, void *in, void **out);
-Error ColorMetadataToDataspace(ColorMetaData color_metadata,
-                               aidl::android::hardware::graphics::common::Dataspace *dataspace);
-Error GetPlaneLayout(private_handle_t *handle,
-                     std::vector<aidl::android::hardware::graphics::common::PlaneLayout> *out);
 }  // namespace gralloc
 
 #endif  // __GR_UTILS_H__

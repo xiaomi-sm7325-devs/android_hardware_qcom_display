@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2021 The Linux Foundation. All rights reserved.
+ * Copyright (c) 2019-2020 The Linux Foundation. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are
@@ -70,12 +70,10 @@ Return<void> QtiMapperExtensions::getInterlacedFlag(void *buffer, getInterlacedF
   auto hnd = static_cast<private_handle_t *>(buffer);
   int interlaced_flag = 0;
   if (buffer != nullptr && private_handle_t::validate(hnd) == 0) {
-    err = Error::NONE;
-    auto ret = getMetaData(hnd, GET_PP_PARAM_INTERLACED, &interlaced_flag);
-    if (ret != 0) {
+    if (getMetaData(hnd, GET_PP_PARAM_INTERLACED, &interlaced_flag) != 0) {
       interlaced_flag = 0;
-      ALOGW("%s: getMetaData returned %d, defaulting to "
-      "interlaced_flag = %d", __FUNCTION__, ret, interlaced_flag);
+    } else {
+      err = Error::NONE;
     }
   }
   hidl_cb(err, interlaced_flag != 0);
@@ -472,14 +470,13 @@ Return<void> QtiMapperExtensions::getMetadataBlob(void *src, getMetadataBlob_cb 
   auto error = Error::BAD_BUFFER;
   hidl_vec<uint8_t> out;
   auto src_hnd = static_cast<private_handle_t *>(src);
-  out.resize(sizeof(MetaData_t));
-
+  out.resize(src_hnd->size);
   if (src != nullptr && private_handle_t::validate(src_hnd) == 0) {
     if (static_cast<IMapperExtensions_1_0_Error>(buf_mgr_->IsBufferImported(src_hnd)) ==
         Error::NONE) {
       MetaData_t *src_data = reinterpret_cast<MetaData_t *>(src_hnd->base_metadata);
       MetaData_t *dst_data = reinterpret_cast<MetaData_t *>(out.data());
-      memcpy(dst_data, src_data, sizeof(MetaData_t));
+      *dst_data = *src_data;
       error = Error::NONE;
       _hidl_cb(error, out);
     }
@@ -489,7 +486,6 @@ Return<void> QtiMapperExtensions::getMetadataBlob(void *src, getMetadataBlob_cb 
   _hidl_cb(error, out);
   return Void();
 }
-
 }  // namespace implementation
 }  // namespace V1_1
 }  // namespace mapperextensions

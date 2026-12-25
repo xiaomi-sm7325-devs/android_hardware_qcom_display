@@ -20,7 +20,7 @@
 /*
 * Changes from Qualcomm Innovation Center are provided under the following license:
 *
-* Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+* Copyright (c) 2022 Qualcomm Innovation Center, Inc. All rights reserved.
 *
 * Redistribution and use in source and binary forms, with or without
 * modification, are permitted (subject to the limitations in the
@@ -34,10 +34,9 @@
 *      disclaimer in the documentation and/or other materials provided
 *      with the distribution.
 *
-*    * Neither the name of Qualcomm Innovation Center, Inc. nor the
-*      names of its contributors may be used to endorse or promote
-*      products derived from this software without specific prior
-*      written permission.
+*    * Neither the name of Qualcomm Innovation Center, Inc. nor the names of its
+*      contributors may be used to endorse or promote products derived
+*      from this software without specific prior written permission.
 *
 * NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
 * GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
@@ -83,6 +82,7 @@ using aidl::android::hardware::graphics::common::BlendMode;
 using aidl::android::hardware::graphics::common::Cta861_3;
 using aidl::android::hardware::graphics::common::Dataspace;
 using aidl::android::hardware::graphics::common::PlaneLayout;
+using aidl::android::hardware::graphics::common::PlaneLayoutComponent;
 using aidl::android::hardware::graphics::common::Rect;
 using aidl::android::hardware::graphics::common::Smpte2086;
 using aidl::android::hardware::graphics::common::StandardMetadataType;
@@ -95,6 +95,75 @@ static BufferInfo GetBufferInfo(const BufferDescriptor &descriptor) {
                     descriptor.GetUsage());
 }
 
+static uint64_t getMetaDataSize(uint64_t reserved_region_size) {
+// Only include the reserved region size when using Metadata_t V2
+#ifndef METADATA_V2
+  reserved_region_size = 0;
+#endif
+  return static_cast<uint64_t>(ROUND_UP_PAGESIZE(sizeof(MetaData_t) + reserved_region_size));
+}
+
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+static void unmapAndReset(private_handle_t *handle) {
+  uint64_t reserved_region_size = handle->reserved_size;
+#else
+static void unmapAndReset(private_handle_t *handle, uint64_t reserved_region_size = 0) {
+#endif
+  if (private_handle_t::validate(handle) == 0 && handle->base_metadata) {
+    munmap(reinterpret_cast<void *>(handle->base_metadata), getMetaDataSize(reserved_region_size));
+    handle->base_metadata = 0;
+  }
+}
+
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+static int validateAndMap(private_handle_t *handle) {
+#else
+static int validateAndMap(private_handle_t *handle, uint64_t reserved_region_size = 0) {
+#endif
+  if (private_handle_t::validate(handle)) {
+    ALOGE("%s: Private handle is invalid - handle:%p", __func__, handle);
+    return -1;
+  }
+  if (handle->fd_metadata < 0) {
+    // Silently return, metadata cannot be used
+    return -1;
+  }
+
+  if (!handle->base_metadata) {
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+    uint64_t reserved_region_size = handle->reserved_size;
+#endif
+    uint64_t size = getMetaDataSize(reserved_region_size);
+    void *base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, handle->fd_metadata, 0);
+    if (base == reinterpret_cast<void *>(MAP_FAILED)) {
+      ALOGE("%s: metadata mmap failed - handle:%p fd: %d err: %s", __func__, handle,
+            handle->fd_metadata, strerror(errno));
+      return -1;
+    }
+    handle->base_metadata = (uintptr_t)base;
+#ifndef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+#ifdef METADATA_V2
+    // The allocator process gets the reserved region size from the BufferDescriptor.
+    // When importing to another process, the reserved size is unknown until mapping the metadata,
+    // hence the re-mapping below
+    auto metadata = reinterpret_cast<MetaData_t *>(handle->base_metadata);
+    if (reserved_region_size == 0 && metadata->reservedSize) {
+      size = getMetaDataSize(metadata->reservedSize);
+      unmapAndReset(handle);
+      void *new_base = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, handle->fd_metadata, 0);
+      if (new_base == reinterpret_cast<void *>(MAP_FAILED)) {
+        ALOGE("%s: metadata mmap failed - handle:%p fd: %d err: %s", __func__, handle,
+              handle->fd_metadata, strerror(errno));
+        return -1;
+      }
+      handle->base_metadata = (uintptr_t)new_base;
+    }
+#endif
+#endif
+  }
+  return 0;
+}
+
 static Error dataspaceToColorMetadata(Dataspace dataspace, ColorMetaData *color_metadata) {
   ColorMetaData out;
   uint32_t primaries = (uint32_t)dataspace & (uint32_t)Dataspace::STANDARD_MASK;
@@ -105,7 +174,7 @@ static Error dataspaceToColorMetadata(Dataspace dataspace, ColorMetaData *color_
     case (uint32_t)Dataspace::STANDARD_BT709:
       out.colorPrimaries = ColorPrimaries_BT709_5;
       break;
-    // TODO(user): verify this is equivalent
+    // TODO(tbalacha): verify this is equivalent
     case (uint32_t)Dataspace::STANDARD_BT470M:
       out.colorPrimaries = ColorPrimaries_BT470_6M;
       break;
@@ -192,112 +261,496 @@ static Error dataspaceToColorMetadata(Dataspace dataspace, ColorMetaData *color_
   color_metadata->range = out.range;
   return Error::NONE;
 }
+static Error colorMetadataToDataspace(ColorMetaData color_metadata, Dataspace *dataspace) {
+  Dataspace primaries, transfer, range = Dataspace::UNKNOWN;
 
-#ifdef QTI_YUV_PLANE_INFO
-static Error getYUVPlaneInfo(const private_handle_t *hnd, struct android_ycbcr ycbcr[2]) {
-  Error err = Error::NONE;
-  int ret = 0;
-  uint32_t width = UINT(hnd->width);
-  uint32_t height = UINT(hnd->height);
-  int format = hnd->format;
-  uint64_t usage = hnd->usage;
-  int32_t interlaced = 0;
-  int plane_count = 0;
-  int unaligned_width = INT(hnd->unaligned_width);
-  int unaligned_height = INT(hnd->unaligned_height);
-  BufferInfo info(unaligned_width, unaligned_height, format, usage);
-
-  auto metadata = reinterpret_cast<MetaData_t *>(hnd->base_metadata);
-
-  memset(ycbcr->reserved, 0, sizeof(ycbcr->reserved));
-
-  // Check metadata  if UBWC buffer has been rendered in linear format
-  if (metadata->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(QTI_LINEAR_FORMAT)])
-    format = metadata->linearFormat;
-
-  // Check metadata if geometry has been updated
-  if (metadata->isStandardMetadataSet[GET_STANDARD_METADATA_STATUS_INDEX(
-          (int64_t)StandardMetadataType::CROP)])
-    BufferInfo info(metadata->crop.right, metadata->crop.bottom, format, usage);
-
-  if (GetAlignedWidthAndHeight(info, &width, &height)) {
-    err = Error::BAD_VALUE;
-    return err;
+  switch (color_metadata.colorPrimaries) {
+    case ColorPrimaries_BT709_5:
+      primaries = Dataspace::STANDARD_BT709;
+      break;
+    // TODO(tbalacha): verify this is equivalent
+    case ColorPrimaries_BT470_6M:
+      primaries = Dataspace::STANDARD_BT470M;
+      break;
+    case ColorPrimaries_BT601_6_625:
+      primaries = Dataspace::STANDARD_BT601_625;
+      break;
+    case ColorPrimaries_BT601_6_525:
+      primaries = Dataspace::STANDARD_BT601_525;
+      break;
+    case ColorPrimaries_GenericFilm:
+      primaries = Dataspace::STANDARD_FILM;
+      break;
+    case ColorPrimaries_BT2020:
+      primaries = Dataspace::STANDARD_BT2020;
+      break;
+    case ColorPrimaries_AdobeRGB:
+      primaries = Dataspace::STANDARD_ADOBE_RGB;
+      break;
+    case ColorPrimaries_DCIP3:
+      primaries = Dataspace::STANDARD_DCI_P3;
+      break;
+    default:
+      return Error::UNSUPPORTED;
+      /*
+       ColorPrimaries_SMPTE_240M;
+       ColorPrimaries_SMPTE_ST428;
+       ColorPrimaries_EBU3213;
+      */
   }
 
-  // Check metadata for interlaced content
-  if (metadata->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(QTI_PP_PARAM_INTERLACED)])
-    interlaced = 1 << 0;
-
-  PlaneLayoutInfo plane_info[8] = {};
-  // Get the chroma offsets from the handle width/height. We take advantage
-  // of the fact the width _is_ the stride
-  ret = GetYUVPlaneInfo(info, format, width, height, interlaced, &plane_count, plane_info);
-  if (ret == 0) {
-    if (interlaced && format == HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS_UBWC) {
-      CopyPlaneLayoutInfotoAndroidYcbcr(hnd->base, plane_count, &plane_info[0], &ycbcr[0]);
-      unsigned int uv_stride = 0, uv_height = 0, uv_size = 0;
-      unsigned int alignment = 4096;
-      uint64_t field_base;
-      height = (height + 1) >> 1;
-#ifndef QMAA
-      uv_stride = MMM_COLOR_FMT_UV_STRIDE(MMM_COLOR_FMT_NV12_UBWC, INT(width));
-      uv_height = MMM_COLOR_FMT_UV_SCANLINES(MMM_COLOR_FMT_NV12_UBWC, INT(height));
-#endif
-      uv_size = ALIGN((uv_stride * uv_height), alignment);
-      field_base = hnd->base + plane_info[1].offset + uv_size;
-      memset(ycbcr[1].reserved, 0, sizeof(ycbcr[1].reserved));
-      CopyPlaneLayoutInfotoAndroidYcbcr(field_base, plane_count, &plane_info[4], &ycbcr[1]);
-    } else {
-      CopyPlaneLayoutInfotoAndroidYcbcr(hnd->base, plane_count, plane_info, ycbcr);
-      switch (format) {
-        case HAL_PIXEL_FORMAT_YCrCb_420_SP:
-        case HAL_PIXEL_FORMAT_YCrCb_422_SP:
-        case HAL_PIXEL_FORMAT_YCrCb_420_SP_ADRENO:
-        case HAL_PIXEL_FORMAT_YCrCb_420_SP_VENUS:
-        case HAL_PIXEL_FORMAT_NV21_ZSL:
-          std::swap(ycbcr->cb, ycbcr->cr);
-      }
-    }
-  } else {
-    err = Error::BAD_VALUE;
+  switch (color_metadata.transfer) {
+    case Transfer_sRGB:
+      transfer = Dataspace::TRANSFER_SRGB;
+      break;
+    case Transfer_Gamma2_2:
+      transfer = Dataspace::TRANSFER_GAMMA2_2;
+      break;
+    case Transfer_Gamma2_8:
+      transfer = Dataspace::TRANSFER_GAMMA2_8;
+      break;
+    case Transfer_SMPTE_170M:
+      transfer = Dataspace::TRANSFER_SMPTE_170M;
+      break;
+    case Transfer_Linear:
+      transfer = Dataspace::TRANSFER_LINEAR;
+      break;
+    case Transfer_HLG:
+      transfer = Dataspace::TRANSFER_HLG;
+      break;
+    default:
+      return Error::UNSUPPORTED;
+      /*
+      Transfer_SMPTE_240M
+      Transfer_Log
+      Transfer_Log_Sqrt
+      Transfer_XvYCC
+      Transfer_BT1361
+      Transfer_sYCC
+      Transfer_BT2020_2_1
+      Transfer_BT2020_2_2
+      Transfer_SMPTE_ST2084
+      Transfer_ST_428
+      */
   }
-  return err;
+
+  switch (color_metadata.range) {
+    case Range_Full:
+      range = Dataspace::RANGE_FULL;
+      break;
+    case Range_Limited:
+      range = Dataspace::RANGE_LIMITED;
+      break;
+    case Range_Extended:
+      range = Dataspace::RANGE_EXTENDED;
+      break;
+    default:
+      return Error::UNSUPPORTED;
+  }
+
+  *dataspace = (Dataspace)((uint32_t)primaries | (uint32_t)transfer | (uint32_t)range);
+  return Error::NONE;
 }
-#endif
 
-int BufferManager::GetCustomDimensions(private_handle_t *hnd, int *stride, int *height) {
-  auto metadata = reinterpret_cast<MetaData_t *>(hnd->base_metadata);
-  hidl_vec<uint8_t> crop;
-  int32_t interlaced = 0;
-  *stride = hnd->width;
-  *height = hnd->height;
-  if (metadata->isStandardMetadataSet[GET_STANDARD_METADATA_STATUS_INDEX(
-          (int64_t)StandardMetadataType::CROP)]) {
-    *stride = metadata->crop.right;
-    *height = metadata->crop.bottom;
-  } else if (metadata
-                 ->isVendorMetadataSet[GET_VENDOR_METADATA_STATUS_INDEX(QTI_PP_PARAM_INTERLACED)]) {
-    interlaced = metadata->interlaced;
-    if (interlaced && IsUBwcFormat(hnd->format)) {
-      uint32_t alignedw = 0, alignedh = 0;
-      BufferInfo info(hnd->width, ((hnd->height + 1) >> 1), hnd->format);
-      int err = GetAlignedWidthAndHeight(info, &alignedw, &alignedh);
-      if (err) {
-        *stride = 0;
-        *height = 0;
-        return err;
+static Error getComponentSizeAndOffset(int32_t format, PlaneLayoutComponent &comp) {
+  switch (format) {
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBA_8888):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBX_8888):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGB_888):
+      comp.sizeInBits = 8;
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.offsetInBits = 8;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.offsetInBits = 16;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value &&
+                 format != HAL_PIXEL_FORMAT_RGB_888) {
+        comp.offsetInBits = 24;
+      } else {
+        return Error::BAD_VALUE;
       }
-      *stride = static_cast<int>(alignedw);
-      *height = static_cast<int>(alignedh * 2);
-    }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGB_565):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 5;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.offsetInBits = 5;
+        comp.sizeInBits = 6;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.offsetInBits = 11;
+        comp.sizeInBits = 5;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGR_565):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.offsetInBits = 11;
+        comp.sizeInBits = 5;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.offsetInBits = 5;
+        comp.sizeInBits = 6;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 5;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGRA_8888):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGRX_8888):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGR_888):
+      comp.sizeInBits = 8;
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.offsetInBits = 16;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.offsetInBits = 8;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value &&
+                 format != HAL_PIXEL_FORMAT_BGR_888) {
+        comp.offsetInBits = 24;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBA_5551):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 5;
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 5;
+        comp.offsetInBits = 5;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 5;
+        comp.offsetInBits = 10;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 1;
+        comp.offsetInBits = 15;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBA_4444):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 4;
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 4;
+        comp.offsetInBits = 4;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 4;
+        comp.offsetInBits = 8;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 4;
+        comp.offsetInBits = 12;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_R_8):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RG_88):
+      comp.sizeInBits = 8;
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value &&
+                 format != HAL_PIXEL_FORMAT_R_8) {
+        comp.offsetInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBA_1010102):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBX_1010102):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 10;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 20;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 2;
+        comp.offsetInBits = 30;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_ARGB_2101010):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_XRGB_2101010):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 2;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 12;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 22;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 2;
+        comp.offsetInBits = 0;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGRA_1010102):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_BGRX_1010102):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 20;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 10;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 2;
+        comp.offsetInBits = 30;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_ABGR_2101010):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_XBGR_2101010):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 22;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 12;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 10;
+        comp.offsetInBits = 2;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 2;
+        comp.offsetInBits = 0;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RGBA_FP16):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_R.value) {
+        comp.sizeInBits = 16;
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_G.value) {
+        comp.sizeInBits = 16;
+        comp.offsetInBits = 16;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_B.value) {
+        comp.sizeInBits = 16;
+        comp.offsetInBits = 32;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_A.value) {
+        comp.sizeInBits = 16;
+        comp.offsetInBits = 48;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCbCr_420_SP):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCbCr_422_SP):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCbCr_420_SP_VENUS):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_NV12_ENCODEABLE):
+      comp.sizeInBits = 8;
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value ||
+          comp.type.value == android::gralloc4::PlaneLayoutComponentType_CB.value) {
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_CR.value) {
+        comp.offsetInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCrCb_420_SP):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCrCb_422_SP):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCrCb_420_SP_ADRENO):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCrCb_420_SP_VENUS):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_NV21_ZSL):
+      comp.sizeInBits = 8;
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value ||
+          comp.type.value == android::gralloc4::PlaneLayoutComponentType_CR.value) {
+        comp.offsetInBits = 0;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_CB.value) {
+        comp.offsetInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_Y16):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 16;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YV12):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value ||
+          comp.type.value == android::gralloc4::PlaneLayoutComponentType_CB.value ||
+          comp.type.value == android::gralloc4::PlaneLayoutComponentType_CR.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_Y8):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCbCr_420_P010):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_YCbCr_420_P010_VENUS):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_Y.value ||
+          comp.type.value == android::gralloc4::PlaneLayoutComponentType_CB.value) {
+        comp.offsetInBits = 6;
+        comp.sizeInBits = 10;
+      } else if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_CR.value) {
+        comp.offsetInBits = 22;
+        comp.sizeInBits = 10;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RAW16):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_RAW.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 16;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RAW12):
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RAW10):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_RAW.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = -1;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    case static_cast<int32_t>(HAL_PIXEL_FORMAT_RAW8):
+      if (comp.type.value == android::gralloc4::PlaneLayoutComponentType_RAW.value) {
+        comp.offsetInBits = 0;
+        comp.sizeInBits = 8;
+      } else {
+        return Error::BAD_VALUE;
+      }
+      break;
+    default:
+      ALOGI_IF(DEBUG, "Offset and size in bits unknown for format %d", format);
+      return Error::UNSUPPORTED;
   }
-  return 0;
+  return Error::NONE;
+}
+
+static void grallocToStandardPlaneLayoutComponentType(uint32_t in,
+                                                      std::vector<PlaneLayoutComponent> *components,
+                                                      int32_t format) {
+  PlaneLayoutComponent comp;
+  comp.offsetInBits = -1;
+  comp.sizeInBits = -1;
+
+  if (in & PLANE_COMPONENT_Y) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_Y;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_Cb) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_CB;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_Cr) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_CR;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_R) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_R;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_G) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_G;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_B) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_B;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_A) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_A;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_RAW) {
+    comp.type = android::gralloc4::PlaneLayoutComponentType_RAW;
+    if (getComponentSizeAndOffset(format, comp) == Error::NONE)
+      components->push_back(comp);
+  }
+
+  if (in & PLANE_COMPONENT_META) {
+    comp.type = qtigralloc::PlaneLayoutComponentType_Meta;
+    components->push_back(comp);
+  }
+}
+
+static Error getFormatLayout(private_handle_t *handle, std::vector<PlaneLayout> *out) {
+  std::vector<PlaneLayout> plane_info;
+  int plane_count = 0;
+  BufferInfo info(handle->unaligned_width, handle->unaligned_height, handle->format, handle->usage);
+
+  gralloc::PlaneLayoutInfo plane_layout[8] = {};
+  if (gralloc::IsYuvFormat(handle->format)) {
+    gralloc::GetYUVPlaneInfo(info, handle->format, handle->width, handle->height, handle->flags,
+                             &plane_count, plane_layout);
+  } else if (gralloc::IsUncompressedRGBFormat(handle->format) ||
+             gralloc::IsCompressedRGBFormat(handle->format)) {
+    gralloc::GetRGBPlaneInfo(info, handle->format, handle->width, handle->height, handle->flags,
+                             &plane_count, plane_layout);
+  } else {
+    return Error::BAD_BUFFER;
+  }
+  plane_info.resize(plane_count);
+  for (int i = 0; i < plane_count; i++) {
+    std::vector<PlaneLayoutComponent> components;
+    grallocToStandardPlaneLayoutComponentType(plane_layout[i].component, &plane_info[i].components,
+                                              handle->format);
+    plane_info[i].horizontalSubsampling = (1ull << plane_layout[i].h_subsampling);
+    plane_info[i].verticalSubsampling = (1ull << plane_layout[i].v_subsampling);
+    plane_info[i].offsetInBytes = static_cast<int64_t>(plane_layout[i].offset);
+    plane_info[i].sampleIncrementInBits = static_cast<int64_t>(plane_layout[i].step * 8);
+    plane_info[i].strideInBytes = static_cast<int64_t>(plane_layout[i].stride_bytes);
+    plane_info[i].totalSizeInBytes = static_cast<int64_t>(plane_layout[i].size);
+    plane_info[i].widthInSamples = handle->unaligned_width >> plane_layout[i].h_subsampling;
+    plane_info[i].heightInSamples = handle->unaligned_height >> plane_layout[i].v_subsampling;
+  }
+  *out = plane_info;
+  return Error::NONE;
 }
 
 BufferManager::BufferManager() : next_id_(0) {
   handles_map_.clear();
   allocator_ = new Allocator();
+  allocator_->Init();
 }
 
 BufferManager *BufferManager::GetInstance() {
@@ -325,7 +778,11 @@ Error BufferManager::FreeBuffer(std::shared_ptr<Buffer> buf) {
     return Error::BAD_BUFFER;
   }
 
-  auto meta_size = GetMetaDataSize(hnd->reserved_size);
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+  auto meta_size = getMetaDataSize(hnd->reserved_size);
+#else
+  auto meta_size = getMetaDataSize(buf->reserved_size);
+#endif
 
   if (allocator_->FreeBuffer(reinterpret_cast<void *>(hnd->base), hnd->size, hnd->offset, hnd->fd,
                              buf->ion_handle_main) != 0) {
@@ -348,18 +805,11 @@ Error BufferManager::FreeBuffer(std::shared_ptr<Buffer> buf) {
 
 Error BufferManager::ValidateBufferSize(private_handle_t const *hnd, BufferInfo info) {
   unsigned int size, alignedw, alignedh;
-  unsigned int max_bpp = gralloc::GetBppForUncompressedRGB(HAL_PIXEL_FORMAT_RGBA_FP16);
   info.format = GetImplDefinedFormat(info.usage, info.format);
-  int ret = GetAlignedWidthAndHeight(info, &alignedw, &alignedh);
-  if ((ret != 0) || (OVERFLOW((alignedw * max_bpp), alignedh))) {
+  int ret = GetBufferSizeAndDimensions(info, &size, &alignedw, &alignedh);
+  if (ret < 0) {
     return Error::BAD_BUFFER;
   }
-
-  ret = GetBufferSizeAndDimensions(info, &size, &alignedw, &alignedh);
-  if (ret != 0) {
-    return Error::BAD_BUFFER;
-  }
-
   auto ion_fd_size = static_cast<unsigned int>(lseek(hnd->fd, 0, SEEK_END));
   if (size != ion_fd_size) {
     return Error::BAD_VALUE;
@@ -372,8 +822,9 @@ void BufferManager::RegisterHandleLocked(const private_handle_t *hnd, int ion_ha
   auto buffer = std::make_shared<Buffer>(hnd, ion_handle, ion_handle_meta);
 
   if (hnd->base_metadata) {
+    auto metadata = reinterpret_cast<MetaData_t *>(hnd->base_metadata);
 #ifdef METADATA_V2
-    buffer->reserved_size = hnd->reserved_size;
+    buffer->reserved_size = metadata->reservedSize;
     if (buffer->reserved_size > 0) {
       buffer->reserved_region_ptr =
           reinterpret_cast<void *>(hnd->base_metadata + sizeof(MetaData_t));
@@ -414,7 +865,7 @@ Error BufferManager::ImportHandleLocked(private_handle_t *hnd) {
   hnd->base_metadata = 0;
   hnd->gpuaddr = 0;
 
-  if (ValidateAndMap(hnd)) {
+  if (validateAndMap(hnd)) {
     ALOGE("Failed to map metadata: hnd: %p, fd:%d, id:%" PRIu64, hnd, hnd->fd, hnd->id);
     return Error::BAD_BUFFER;
   }
@@ -681,7 +1132,7 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
 
   // Allocate memory for MetaData
   AllocData e_data;
-  e_data.size = static_cast<unsigned int>(GetMetaDataSize(descriptor.GetReservedSize()));
+  e_data.size = static_cast<unsigned int>(getMetaDataSize(descriptor.GetReservedSize()));
   e_data.handle = data.handle;
   e_data.align = page_size;
 
@@ -709,7 +1160,9 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
                           descriptor.GetWidth(), descriptor.GetHeight(), format, buffer_type,
                           data.size, usage);
 
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
   hnd->reserved_size = static_cast<unsigned int>(descriptor.GetReservedSize());
+#endif
   hnd->id = ++next_id_;
   hnd->base = 0;
   hnd->base_metadata = 0;
@@ -720,14 +1173,15 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
     setMetaDataAndUnmap(hnd, SET_GRAPHICS_METADATA, reinterpret_cast<void *>(&graphics_metadata));
   }
 
-#ifdef METADATA_V2
-  auto error = ValidateAndMap(hnd, descriptor.GetReservedSize());
+
+#if !defined(GRALLOC_HANDLE_HAS_RESERVED_SIZE) && defined(METADATA_V2)
+  auto error = validateAndMap(hnd, descriptor.GetReservedSize());
 #else
-  auto error = ValidateAndMap(hnd);
+  auto error = validateAndMap(hnd);
 #endif
 
   if (error != 0) {
-    ALOGE("ValidateAndMap failed");
+    ALOGE("validateAndMap failed");
     return Error::BAD_BUFFER;
   }
   auto metadata = reinterpret_cast<MetaData_t *>(hnd->base_metadata);
@@ -746,7 +1200,12 @@ Error BufferManager::AllocateBuffer(const BufferDescriptor &descriptor, buffer_h
   metadata->crop.right = hnd->width;
   metadata->crop.bottom = hnd->height;
 
-  UnmapAndReset(hnd, descriptor.GetReservedSize());
+#ifdef GRALLOC_HANDLE_HAS_RESERVED_SIZE
+  unmapAndReset(hnd);
+#else
+  unmapAndReset(hnd, descriptor.GetReservedSize());
+#endif
+
   *handle = hnd;
 
   RegisterHandleLocked(hnd, data.ion_handle, e_data.ion_handle);
@@ -854,22 +1313,6 @@ Error BufferManager::GetReservedRegion(private_handle_t *handle, void **reserved
   return Error::NONE;
 }
 
-Error BufferManager::GetMetadataValue(private_handle_t *handle, int64_t metadatatype_value,
-                                      void *param) {
-  std::lock_guard<std::mutex> lock(buffer_lock_);
-  if (!handle)
-    return Error::BAD_BUFFER;
-  auto buf = GetBufferFromHandleLocked(handle);
-  if (buf == nullptr)
-    return Error::BAD_BUFFER;
-
-  if (!handle->base_metadata) {
-    return Error::BAD_BUFFER;
-  }
-
-  return GetMetaDataValue(handle, metadatatype_value, param);
-}
-
 Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_value,
                                  hidl_vec<uint8_t> *out) {
   std::lock_guard<std::mutex> lock(buffer_lock_);
@@ -885,58 +1328,29 @@ Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_
 
   auto metadata = reinterpret_cast<MetaData_t *>(handle->base_metadata);
 
-  void *metadata_ptr = nullptr;
-  Error error = GetMetaDataByReference(handle, metadatatype_value, &metadata_ptr);
+  Error error = Error::NONE;
   switch (metadatatype_value) {
     case (int64_t)StandardMetadataType::BUFFER_ID:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeBufferId(*reinterpret_cast<uint64_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeBufferId((uint64_t)handle->id, out);
       break;
     case (int64_t)StandardMetadataType::NAME: {
-      if (metadata_ptr != nullptr) {
-        std::string name(reinterpret_cast<char *>(metadata_ptr));
-        android::gralloc4::encodeName(name, out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      std::string name(metadata->name);
+      android::gralloc4::encodeName(name, out);
       break;
     }
     case (int64_t)StandardMetadataType::WIDTH:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeWidth(
-            static_cast<uint64_t>(*reinterpret_cast<int32_t *>(metadata_ptr)), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeWidth((uint64_t)handle->unaligned_width, out);
       break;
     case (int64_t)StandardMetadataType::HEIGHT:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeHeight(
-            static_cast<uint64_t>(*reinterpret_cast<int32_t *>(metadata_ptr)), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeHeight((uint64_t)handle->unaligned_height, out);
       break;
     case (int64_t)StandardMetadataType::LAYER_COUNT:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeLayerCount(
-            static_cast<uint64_t>(*reinterpret_cast<uint32_t *>(metadata_ptr)), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeLayerCount((uint64_t)handle->layer_count, out);
       break;
     case (int64_t)StandardMetadataType::PIXEL_FORMAT_REQUESTED:
-      // TODO(user): need to return IMPLEMENTATION_DEFINED,
+      // TODO(tbalacha): need to return IMPLEMENTATION_DEFINED,
       // which wouldn't be known from private_handle_t
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodePixelFormatRequested(
-            static_cast<PixelFormat>(*reinterpret_cast<int32_t *>(metadata_ptr)), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodePixelFormatRequested((PixelFormat)handle->format, out);
       break;
     case (int64_t)StandardMetadataType::PIXEL_FORMAT_FOURCC: {
       uint32_t drm_format = 0;
@@ -953,21 +1367,12 @@ Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_
       break;
     }
     case (int64_t)StandardMetadataType::USAGE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUsage(*reinterpret_cast<uint64_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUsage((uint64_t)handle->usage, out);
       break;
     case (int64_t)StandardMetadataType::ALLOCATION_SIZE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeAllocationSize(*reinterpret_cast<uint64_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeAllocationSize((uint64_t)handle->size, out);
       break;
     case (int64_t)StandardMetadataType::PROTECTED_CONTENT: {
-      // update to use metadata ptr when implemented
       uint64_t protected_content = (handle->flags & qtigralloc::PRIV_FLAGS_SECURE_BUFFER) ? 1 : 0;
       android::gralloc4::encodeProtectedContent(protected_content, out);
       break;
@@ -980,7 +1385,7 @@ Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_
       if (metadata->isStandardMetadataSet[GET_STANDARD_METADATA_STATUS_INDEX(metadatatype_value)]) {
 #endif
         Dataspace dataspace;
-        ColorMetadataToDataspace(metadata->color, &dataspace);
+        colorMetadataToDataspace(metadata->color, &dataspace);
         android::gralloc4::encodeDataspace(dataspace, out);
 #ifdef METADATA_V2
       } else {
@@ -1005,16 +1410,12 @@ Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_
       break;
     case (int64_t)StandardMetadataType::PLANE_LAYOUTS: {
       std::vector<PlaneLayout> plane_layouts;
-      GetPlaneLayout(handle, &plane_layouts);
+      getFormatLayout(handle, &plane_layouts);
       android::gralloc4::encodePlaneLayouts(plane_layouts, out);
       break;
     }
     case (int64_t)StandardMetadataType::BLEND_MODE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeBlendMode(*reinterpret_cast<BlendMode *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeBlendMode((BlendMode)metadata->blendMode, out);
       break;
     case (int64_t)StandardMetadataType::SMPTE2086: {
       if (metadata->color.masteringDisplayInfo.colorVolumeSEIEnabled) {
@@ -1085,252 +1486,81 @@ Error BufferManager::GetMetadata(private_handle_t *handle, int64_t metadatatype_
       break;
     }
     case QTI_VT_TIMESTAMP:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint64(qtigralloc::MetadataType_VTTimestamp,
-                                        *reinterpret_cast<uint64_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint64(qtigralloc::MetadataType_VTTimestamp, metadata->vtTimeStamp,
+                                      out);
       break;
     case QTI_COLOR_METADATA:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeColorMetadata(*reinterpret_cast<ColorMetaData *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeColorMetadata(metadata->color, out);
       break;
     case QTI_PP_PARAM_INTERLACED:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeInt32(qtigralloc::MetadataType_PPParamInterlaced,
-                                       *reinterpret_cast<int32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeInt32(qtigralloc::MetadataType_PPParamInterlaced,
+                                     metadata->interlaced, out);
       break;
     case QTI_VIDEO_PERF_MODE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_VideoPerfMode,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_VideoPerfMode,
+                                      metadata->isVideoPerfMode, out);
       break;
     case QTI_GRAPHICS_METADATA:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeGraphicsMetadata(*reinterpret_cast<GraphicsMetadata *>(metadata_ptr),
-                                           out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeGraphicsMetadata(metadata->graphics_metadata, out);
       break;
     case QTI_UBWC_CR_STATS_INFO:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeUBWCStats(reinterpret_cast<UBWCStats *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeUBWCStats(metadata->ubwcCRStats, out);
       break;
     case QTI_REFRESH_RATE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeFloat(qtigralloc::MetadataType_RefreshRate,
-                                       *reinterpret_cast<float *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeFloat(qtigralloc::MetadataType_RefreshRate, metadata->refreshrate,
+                                     out);
       break;
     case QTI_MAP_SECURE_BUFFER:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeInt32(qtigralloc::MetadataType_MapSecureBuffer,
-                                       *reinterpret_cast<int32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeInt32(qtigralloc::MetadataType_MapSecureBuffer,
+                                     metadata->mapSecureBuffer, out);
       break;
     case QTI_LINEAR_FORMAT:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_LinearFormat,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_LinearFormat, metadata->linearFormat,
+                                      out);
       break;
     case QTI_SINGLE_BUFFER_MODE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_SingleBufferMode,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_SingleBufferMode,
+                                      metadata->isSingleBufferMode, out);
       break;
     case QTI_CVP_METADATA:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeCVPMetadata(*reinterpret_cast<CVPMetadata *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeCVPMetadata(metadata->cvpMetadata, out);
       break;
     case QTI_VIDEO_HISTOGRAM_STATS:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeVideoHistogramMetadata(
-            *reinterpret_cast<VideoHistogramMetadata *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeVideoHistogramMetadata(metadata->video_histogram_stats, out);
       break;
     case QTI_FD:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeInt32(qtigralloc::MetadataType_FD,
-                                       *reinterpret_cast<int32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeInt32(qtigralloc::MetadataType_FD, handle->fd, out);
       break;
     case QTI_PRIVATE_FLAGS:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeInt32(qtigralloc::MetadataType_PrivateFlags,
-                                       *reinterpret_cast<int32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeInt32(qtigralloc::MetadataType_PrivateFlags, handle->flags, out);
       break;
     case QTI_ALIGNED_WIDTH_IN_PIXELS:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_AlignedWidthInPixels,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_AlignedWidthInPixels, handle->width,
+                                      out);
       break;
     case QTI_ALIGNED_HEIGHT_IN_PIXELS:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_AlignedHeightInPixels,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_AlignedHeightInPixels,
+                                      handle->height, out);
       break;
 #ifdef METADATA_V2
     case QTI_STANDARD_METADATA_STATUS:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeMetadataState(reinterpret_cast<bool *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeMetadataState(metadata->isStandardMetadataSet, out);
       break;
     case QTI_VENDOR_METADATA_STATUS:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeMetadataState(reinterpret_cast<bool *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeMetadataState(metadata->isVendorMetadataSet, out);
       break;
 #endif
 #ifdef QTI_BUFFER_TYPE
     case QTI_BUFFER_TYPE:
-      if (metadata_ptr != nullptr) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_BufferType,
-                                        *reinterpret_cast<uint32_t *>(metadata_ptr), out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      android::gralloc4::encodeUint32(qtigralloc::MetadataType_BufferType, handle->buffer_type,
+                                      out);
       break;
 #endif
 #ifdef QTI_VIDEO_TS_INFO
     case QTI_VIDEO_TS_INFO:
-      if (metadata_ptr != nullptr) {
-        qtigralloc::encodeVideoTimestampInfo(*reinterpret_cast<VideoTimestampInfo *>(metadata_ptr),
-                                             out);
-      } else {
-        return Error::BAD_VALUE;
-      }
+      qtigralloc::encodeVideoTimestampInfo(metadata->videoTsInfo, out);
       break;
 #endif
-#ifdef QTI_CUSTOM_DIMENSIONS_STRIDE
-    case QTI_CUSTOM_DIMENSIONS_STRIDE: {
-      int32_t stride;
-      int32_t height;
-      if (GetCustomDimensions(handle, &stride, &height) == 0) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_CustomDimensionsStride, stride,
-                                        out);
-        break;
-      } else {
-        error = Error::BAD_VALUE;
-        break;
-      }
-    }
-#endif
-#ifdef QTI_CUSTOM_DIMENSIONS_HEIGHT
-    case QTI_CUSTOM_DIMENSIONS_HEIGHT: {
-      int32_t stride = handle->width;
-      int32_t height = handle->height;
-      if (GetCustomDimensions(handle, &stride, &height) == 0) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_CustomDimensionsHeight, height,
-                                        out);
-        break;
-      } else {
-        error = Error::BAD_VALUE;
-        break;
-      }
-    }
-#endif
-#ifdef QTI_RGB_DATA_ADDRESS
-    case QTI_RGB_DATA_ADDRESS: {
-      void *rgb_data = nullptr;
-      if (GetRgbDataAddress(handle, &rgb_data) == 0) {
-        uint64_t addr_ptr = reinterpret_cast<std::uintptr_t>(rgb_data);
-        android::gralloc4::encodeUint64(qtigralloc::MetadataType_RgbDataAddress, addr_ptr, out);
-        break;
-      } else {
-        error = Error::BAD_BUFFER;
-        break;
-      }
-    }
-#endif
-#ifdef QTI_COLORSPACE
-    case QTI_COLORSPACE: {
-      uint32_t colorspace;
-      error = GetColorSpaceFromColorMetaData(metadata->color, &colorspace);
-      if (error == Error::NONE) {
-        android::gralloc4::encodeUint32(qtigralloc::MetadataType_ColorSpace, colorspace, out);
-        break;
-      } else {
-        error = Error::BAD_BUFFER;
-        break;
-      }
-    }
-#endif
-#ifdef QTI_YUV_PLANE_INFO
-    case QTI_YUV_PLANE_INFO: {
-      qti_ycbcr layout[2];
-      android_ycbcr yuv_plane_info[2];
-      error = getYUVPlaneInfo(handle, yuv_plane_info);
-      if (error == Error::NONE) {
-        for (int i = 0; i < 2; i++) {
-          layout[i].y = yuv_plane_info[i].y;
-          layout[i].cr = yuv_plane_info[i].cr;
-          layout[i].cb = yuv_plane_info[i].cb;
-          layout[i].yStride = static_cast<uint32_t>(yuv_plane_info[i].ystride);
-          layout[i].cStride = static_cast<uint32_t>(yuv_plane_info[i].cstride);
-          layout[i].chromaStep = static_cast<uint32_t>(yuv_plane_info[i].chroma_step);
-        }
-
-        uint64_t yOffset = (reinterpret_cast<uint64_t>(layout[0].y) - handle->base);
-        uint64_t crOffset = (reinterpret_cast<uint64_t>(layout[0].cr) - handle->base);
-        uint64_t cbOffset = (reinterpret_cast<uint64_t>(layout[0].cb) - handle->base);
-        ALOGD_IF(DEBUG, " layout: y: %" PRIu64 " , cr: %" PRIu64 " , cb: %" PRIu64
-              " , yStride: %d, cStride: %d, chromaStep: %d ",
-              yOffset, crOffset, cbOffset, layout[0].yStride, layout[0].cStride,
-              layout[0].chromaStep);
-
-        qtigralloc::encodeYUVPlaneInfoMetadata(layout, out);
-        break;
-      } else {
-        error = Error::BAD_BUFFER;
-        break;
-      }
-    }
-#endif
-
     default:
       error = Error::UNSUPPORTED;
   }
@@ -1394,19 +1624,7 @@ Error BufferManager::SetMetadata(private_handle_t *handle, int64_t metadatatype_
     case QTI_PRIVATE_FLAGS:
     case QTI_ALIGNED_WIDTH_IN_PIXELS:
     case QTI_ALIGNED_HEIGHT_IN_PIXELS:
-#ifdef QTI_CUSTOM_DIMENSIONS_STRIDE
-    case QTI_CUSTOM_DIMENSIONS_STRIDE:
-#endif
-#ifdef QTI_CUSTOM_DIMENSIONS_HEIGHT
-    case QTI_CUSTOM_DIMENSIONS_HEIGHT:
-#endif
-#ifdef QTI_RGB_DATA_ADDRESS
-    case QTI_RGB_DATA_ADDRESS:
-#endif
-#ifdef QTI_COLORSPACE
-    case QTI_COLORSPACE:
       return Error::UNSUPPORTED;
-#endif
     case (int64_t)StandardMetadataType::DATASPACE:
       Dataspace dataspace;
       if (android::gralloc4::decodeDataspace(in, &dataspace)) {
