@@ -1014,9 +1014,8 @@ DisplayError HWCLayer::SetMetaData(const private_handle_t *pvt_handle, Layer *la
   LayerBuffer *layer_buffer = &layer->input_buffer;
   private_handle_t *handle = const_cast<private_handle_t *>(pvt_handle);
 
-  std::string name = "";
-  gralloc::GetMetaDataValue(handle, android::gralloc4::MetadataType_Name.value, &name);
-  name_ = name;
+  // redwood: the sm8350 gralloc libs have no GetMetaDataValue; the name is only for logs
+  name_ = "";
 
   float fps = 0;
   uint32_t frame_rate = layer->frame_rate;
